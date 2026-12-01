@@ -302,6 +302,28 @@ def _check_swapped_request_pages(heads, record_property, *, sliding_window):
         )
 
 
+def test_metadata_without_length_tensors_defaults_to_no_mask():
+    from sgl_kernel_npu.operators.attention import flash_attn_metadata
+
+    impl, _ = get_test_impls()
+    require_test_impl(flash_attn_metadata, impl)
+    # BSND permits no length tensors with explicit batch and positive maxima.
+    # This selects the pinned binding's no-Tensor fallback; its own None mask
+    # default incorrectly becomes mode 1 unless the public wrapper normalizes it.
+    metadata = flash_attn_metadata(
+        16,
+        2,
+        HEAD_DIM,
+        batch_size=2,
+        max_seqlen_q=8,
+        max_seqlen_kv=65,
+        impl=impl,
+    )
+    assert metadata.dtype == torch.int32
+    assert metadata.device.type == "npu"
+    assert metadata.ndim == 1 and metadata.numel() > 0
+
+
 @pytest.mark.parametrize("heads", HEAD_CASES)
 class TestFullAttention:
     @pytest.mark.parametrize(

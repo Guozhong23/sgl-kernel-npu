@@ -231,32 +231,79 @@ def flash_attn_metadata(
 ):
     """Build opaque native scheduling metadata; no attention computation.
 
-    Defaults follow the exported Torch schema, including optional None scalar
-    attributes. Callers should explicitly pass lengths, head_dim_v, layouts,
-    maxima, mask_mode and windows matching flash_attn; the upstream pair cannot
-    validate consistency between calls. For inference use is_grad_enabled=False.
-    cu_seqlens_q/kv and seqused_q/kv are optional INT32 length tensors; paged KV
-    uses seqused_kv and cu_seqlens_kv=None. batch_size is the request count.
+    None scalar defaults are normalized to the pinned native ABI: mask mode 0,
+    BSND layouts and -1 for unspecified dimensions, maxima and window bounds.
+    TND requires cumulative lengths; paged KV requires seqused_kv. Dense BSND
+    and BNSD may omit length tensors when batch_size and positive Q/KV maxima
+    are supplied. Otherwise a length tensor must establish the missing length.
+    No tensor values are read or copied to infer maxima.
+
+    Pass lengths, layouts, maxima, mask/window attributes matching flash_attn;
+    the pair cannot validate consistency between calls. Length tensors are
+    INT32; paged KV uses cu_seqlens_kv=None. For inference use
+    is_grad_enabled=False. batch_size is the request count.
 
     Returns a one-dimensional INT32 NPU tensor with upstream-defined capacity;
     callers must not hard-code its size. auto and cann_ops_transformers_cann920
     both use only the wheel's bundled arch35/CANN 9.2.0 implementation.
     """
+    layout_q = "BSND" if layout_q is None else layout_q
+    layout_kv = "BSND" if layout_kv is None else layout_kv
+    layout_out = "BSND" if layout_out is None else layout_out
+    if layout_q == "TND":
+        if cu_seqlens_q is None:
+            raise ValueError("layout_q=TND requires cu_seqlens_q")
+    elif layout_q in ("BSND", "BNSD"):
+        if cu_seqlens_q is not None:
+            raise ValueError(f"layout_q={layout_q} does not accept cu_seqlens_q")
+        if seqused_q is None:
+            if max_seqlen_q is None or max_seqlen_q <= 0:
+                raise ValueError(
+                    f"layout_q={layout_q} requires seqused_q or positive max_seqlen_q"
+                )
+            if batch_size is None or batch_size <= 0:
+                raise ValueError(
+                    f"layout_q={layout_q} requires seqused_q or positive batch_size"
+                )
+    else:
+        raise ValueError(f"Unsupported layout_q: {layout_q}")
+
+    if layout_kv == "TND":
+        if cu_seqlens_kv is None:
+            raise ValueError("layout_kv=TND requires cu_seqlens_kv")
+    elif layout_kv in ("PA_BBND", "PA_BNBD", "PA_NZ"):
+        if seqused_kv is None:
+            raise ValueError(f"layout_kv={layout_kv} requires seqused_kv")
+    elif layout_kv in ("BSND", "BNSD"):
+        if cu_seqlens_kv is not None:
+            raise ValueError(f"layout_kv={layout_kv} does not accept cu_seqlens_kv")
+        if seqused_kv is None and (max_seqlen_kv is None or max_seqlen_kv <= 0):
+            raise ValueError(
+                f"layout_kv={layout_kv} requires seqused_kv or positive max_seqlen_kv"
+            )
+    else:
+        raise ValueError(f"Unsupported layout_kv: {layout_kv}")
+
+    max_seqlen_q = -1 if max_seqlen_q is None else max_seqlen_q
+    max_seqlen_kv = -1 if max_seqlen_kv is None else max_seqlen_kv
+    if is_grad_enabled and (max_seqlen_q < 0 or max_seqlen_kv < 0):
+        raise ValueError("is_grad_enabled=True requires nonnegative Q and KV maxima")
+
     return get_impl_by_name("attention.flash_attn_metadata", impl)(
         num_heads_q,
         num_heads_kv,
         head_dim,
-        head_dim_v=head_dim_v,
+        head_dim_v=-1 if head_dim_v is None else head_dim_v,
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_kv=cu_seqlens_kv,
         seqused_q=seqused_q,
         seqused_kv=seqused_kv,
-        batch_size=batch_size,
+        batch_size=-1 if batch_size is None else batch_size,
         max_seqlen_q=max_seqlen_q,
         max_seqlen_kv=max_seqlen_kv,
-        mask_mode=mask_mode,
-        win_left=win_left,
-        win_right=win_right,
+        mask_mode=0 if mask_mode is None else mask_mode,
+        win_left=-1 if win_left is None else win_left,
+        win_right=-1 if win_right is None else win_right,
         layout_q=layout_q,
         layout_kv=layout_kv,
         layout_out=layout_out,

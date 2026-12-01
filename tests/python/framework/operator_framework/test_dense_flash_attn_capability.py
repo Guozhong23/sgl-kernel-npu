@@ -297,3 +297,129 @@ def test_success_resolves_both_exports_and_caches_native_loading(capability):
         call(capability.binding_name),
     ]
     capability.load.assert_called_once_with()
+
+
+@pytest.fixture
+def metadata_dispatch(capability, monkeypatch):
+    backend = Mock(return_value=object())
+    lookup = Mock(return_value=backend)
+    monkeypatch.setattr(capability.module, "get_impl_by_name", lookup)
+    return backend, lookup
+
+
+@pytest.mark.parametrize("layout", [None, "BSND", "BNSD"])
+def test_metadata_without_length_tensors_defaults_to_no_mask(
+    capability, metadata_dispatch, layout
+):
+    backend, lookup = metadata_dispatch
+    result = capability.module.flash_attn_metadata(
+        16,
+        2,
+        64,
+        batch_size=2,
+        max_seqlen_q=8,
+        max_seqlen_kv=65,
+        layout_q=layout,
+        layout_kv=layout,
+        layout_out=layout,
+    )
+    lookup.assert_called_once_with("attention.flash_attn_metadata", "auto")
+    assert result is backend.return_value
+    backend.assert_called_once_with(
+        16,
+        2,
+        64,
+        head_dim_v=-1,
+        cu_seqlens_q=None,
+        cu_seqlens_kv=None,
+        seqused_q=None,
+        seqused_kv=None,
+        batch_size=2,
+        max_seqlen_q=8,
+        max_seqlen_kv=65,
+        mask_mode=0,
+        win_left=-1,
+        win_right=-1,
+        layout_q=layout or "BSND",
+        layout_kv=layout or "BSND",
+        layout_out=layout or "BSND",
+        is_grad_enabled=False,
+    )
+
+
+@pytest.mark.parametrize("mask_mode,win_left,win_right", [(3, -1, -1), (4, 127, 0)])
+@pytest.mark.parametrize("explicit_maxima", [False, True])
+def test_metadata_paged_lengths_preserve_explicit_mask_and_maxima(
+    capability, metadata_dispatch, mask_mode, win_left, win_right, explicit_maxima
+):
+    backend, _ = metadata_dispatch
+    cu_q, used_q, used_kv = object(), object(), object()
+    maxima = dict(max_seqlen_q=8, max_seqlen_kv=128) if explicit_maxima else {}
+    capability.module.flash_attn_metadata(
+        16,
+        2,
+        64,
+        head_dim_v=64,
+        batch_size=2,
+        cu_seqlens_q=cu_q,
+        seqused_q=used_q,
+        seqused_kv=used_kv,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        layout_out="TND",
+        mask_mode=mask_mode,
+        win_left=win_left,
+        win_right=win_right,
+        **maxima,
+    )
+    arguments = backend.call_args.kwargs
+    assert arguments["cu_seqlens_q"] is cu_q
+    assert arguments["seqused_q"] is used_q
+    assert arguments["seqused_kv"] is used_kv
+    assert arguments["cu_seqlens_kv"] is None
+    assert arguments["max_seqlen_q"] == (8 if explicit_maxima else -1)
+    assert arguments["max_seqlen_kv"] == (128 if explicit_maxima else -1)
+    assert arguments["head_dim_v"] == 64
+    assert arguments["mask_mode"] == mask_mode
+    assert arguments["win_left"] == win_left
+    assert arguments["win_right"] == win_right
+
+
+def test_metadata_dense_used_lengths_allow_native_sentinels(capability, metadata_dispatch):
+    backend, _ = metadata_dispatch
+    used_q, used_kv = object(), object()
+    capability.module.flash_attn_metadata(16, 2, 64, seqused_q=used_q, seqused_kv=used_kv)
+    arguments = backend.call_args.kwargs
+    assert arguments["seqused_q"] is used_q
+    assert arguments["seqused_kv"] is used_kv
+    assert arguments["batch_size"] == -1
+    assert arguments["max_seqlen_q"] == -1
+    assert arguments["max_seqlen_kv"] == -1
+    assert arguments["mask_mode"] == 0
+
+
+@pytest.mark.parametrize(
+    "overrides,missing",
+    [
+        ({"layout_q": "TND"}, "cu_seqlens_q"),
+        ({"layout_kv": "TND"}, "cu_seqlens_kv"),
+        ({"layout_kv": "PA_BBND"}, "seqused_kv"),
+        ({"layout_kv": "PA_BNBD"}, "seqused_kv"),
+        ({"layout_kv": "PA_NZ"}, "seqused_kv"),
+        ({"batch_size": None}, "batch_size"),
+        ({"max_seqlen_q": None}, "max_seqlen_q"),
+        ({"max_seqlen_q": -1}, "max_seqlen_q"),
+        ({"max_seqlen_kv": None}, "max_seqlen_kv"),
+        ({"max_seqlen_kv": -1}, "max_seqlen_kv"),
+    ],
+)
+def test_metadata_missing_layout_lengths_fail_before_native_dispatch(
+    capability, metadata_dispatch, overrides, missing
+):
+    backend, lookup = metadata_dispatch
+    arguments = dict(batch_size=2, max_seqlen_q=8, max_seqlen_kv=65)
+    arguments.update(overrides)
+    with pytest.raises(ValueError, match=missing):
+        capability.module.flash_attn_metadata(16, 2, 64, **arguments)
+    lookup.assert_not_called()
+    backend.assert_not_called()
