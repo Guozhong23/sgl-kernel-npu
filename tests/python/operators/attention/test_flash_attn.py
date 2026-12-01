@@ -31,6 +31,20 @@ SOFTMAX_SCALE = HEAD_DIM**-0.5
 BF16_STANDARD = DEFAULT_STANDARDS["torch.bfloat16"]
 
 
+@pytest.fixture(autouse=True)
+def dense_flash_attn_available(configure_public_interface_test):
+    from sgl_kernel_npu.operators.attention import supports_dense_flash_attn_sinks
+
+    # Registry availability alone only establishes ARCH35, not the CANN version
+    # or optional wheel contents. Declared-but-broken imports/native loaders
+    # deliberately propagate their original exception through this query.
+    if supports_dense_flash_attn_sinks() is False:
+        pytest.skip(
+            "Dense FlashAttn requires ARCH35/CANN 9.2.0 and the wheel's "
+            "ops_transformer Python/native pair"
+        )
+
+
 @dataclass
 class LogicalInputs:
     """BF16 source tensors retained on CPU before constructing the page pool."""
