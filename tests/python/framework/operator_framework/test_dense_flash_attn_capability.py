@@ -12,6 +12,24 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
+from torch._C import parse_schema
+
+# The pinned e7da18105f08 binding contract, parsed without registering any op.
+_SCHEMAS = [
+    "flash_attn(Tensor q, Tensor k, Tensor v, Tensor? block_table=None, "
+    "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_kv=None, Tensor? seqused_q=None, "
+    "Tensor? seqused_kv=None, Tensor? sinks=None, Tensor? attn_mask=None, "
+    "Tensor? metadata=None, float softmax_scale=1.0, int mask_mode=0, "
+    "int win_left=-1, int win_right=-1, int max_seqlen_q=-1, int max_seqlen_kv=-1, "
+    'str layout_q="BSND", str layout_kv="BSND", str layout_out="BSND", '
+    "bool return_softmax_lse=False) -> (Tensor, Tensor)",
+    "flash_attn_metadata(int num_heads_q, int num_heads_kv, int head_dim, *, "
+    "int? head_dim_v=None, Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_kv=None, "
+    "Tensor? seqused_q=None, Tensor? seqused_kv=None, int? batch_size=None, "
+    "int? max_seqlen_q=None, int? max_seqlen_kv=None, int? mask_mode=None, "
+    "int? win_left=None, int? win_right=None, str? layout_q=None, str? layout_kv=None, "
+    "str? layout_out=None, bool is_grad_enabled=False) -> Tensor",
+]
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -29,7 +47,9 @@ def npu_runtime():
 def capability(package_factory, npu_runtime, monkeypatch, tmp_path):
     # Any accidental runtime import fails instead of initializing an installed
     # package. package_factory loads generation.py without running parent init.
-    for name in ("acl", "torch", "torch_npu", "sgl_kernel_npu"):
+    # CPU PyTorch's schema parser is allowed; no dispatcher registration or NPU
+    # module import is needed by these tests.
+    for name in ("acl", "torch_npu", "sgl_kernel_npu"):
         monkeypatch.setitem(sys.modules, name, None)
     package = package_factory()
     generation = package.generation
@@ -89,7 +109,14 @@ def capability(package_factory, npu_runtime, monkeypatch, tmp_path):
             computations.append(function)
     load = Mock(return_value=extension)
     binding = ModuleType(binding_name)
-    binding.flash_attn_op_builder = SimpleNamespace(load=load)
+    schemas = list(_SCHEMAS)
+    binding.flash_attn_op_builder = SimpleNamespace(load=load, schema=lambda: schemas)
+    for name, declaration in zip(module._EXPORTS, schemas):
+        function = getattr(ops, name)
+        function.default = SimpleNamespace(
+            _schema=parse_schema(f"{module._TORCH_NAMESPACE}::{declaration}")
+        )
+        setattr(binding, name, function)
 
     def resolve(name):
         if name == ops_name:
@@ -117,6 +144,8 @@ def capability(package_factory, npu_runtime, monkeypatch, tmp_path):
         load=load,
         ops_name=ops_name,
         binding_name=binding_name,
+        binding=binding,
+        schemas=schemas,
     )
     for function in computations:
         function.assert_not_called()
@@ -297,6 +326,72 @@ def test_success_resolves_both_exports_and_caches_native_loading(capability):
         call(capability.binding_name),
     ]
     capability.load.assert_called_once_with()
+
+
+@pytest.mark.parametrize("export", ["flash_attn", "flash_attn_metadata"])
+@pytest.mark.parametrize(
+    "damage", ["external-namespace", "missing-schema", "argument-type", "return-type"]
+)
+def test_dispatcher_abi_failures_precede_native_loading(capability, export, damage):
+    capability.write_manifest()
+    function = getattr(capability.ops, export)
+    schema = str(function.default._schema)
+    if damage == "external-namespace":
+        schema = schema.replace(capability.module._TORCH_NAMESPACE, "cann_ops_transformer")
+    elif damage == "missing-schema":
+        function.default = None
+    elif damage == "argument-type":
+        declaration = _SCHEMAS[capability.module._EXPORTS.index(export)]
+        declaration = declaration.replace(
+            "float softmax_scale=1.0", "int softmax_scale=1"
+        ).replace("int num_heads_q", "float num_heads_q")
+        schema = f"{capability.module._TORCH_NAMESPACE}::{declaration}"
+    else:
+        schema = schema.replace("-> (Tensor, Tensor)", "-> Tensor").replace(
+            "-> Tensor", "-> Tensor[]"
+        )
+    if damage != "missing-schema":
+        function.default._schema = parse_schema(schema)
+
+    with pytest.raises(RuntimeError, match="dispatcher ABI mismatch"):
+        capability.module.supports_dense_flash_attn_sinks()
+    capability.load.assert_not_called()
+
+
+@pytest.mark.parametrize("old_binding", [False, True])
+def test_legacy_16_argument_metadata_is_not_reported_available(capability, old_binding):
+    capability.write_manifest()
+    declaration = capability.schemas[1].replace("int? head_dim_v=None, ", "").replace(
+        ", bool is_grad_enabled=False", ""
+    )
+    capability.ops.flash_attn_metadata.default._schema = parse_schema(
+        f"{capability.module._TORCH_NAMESPACE}::{declaration}"
+    )
+    if old_binding:
+        # A stale staged builder must not legitimize an equally stale dispatcher.
+        capability.schemas[1] = declaration
+    with pytest.raises(RuntimeError, match="dispatcher ABI mismatch"):
+        capability.module.supports_dense_flash_attn_sinks()
+    capability.load.assert_not_called()
+
+
+@pytest.mark.parametrize("damage", ["default", "keyword-only", "export-identity"])
+def test_metadata_contract_and_export_identity_are_checked(capability, damage):
+    capability.write_manifest()
+    function = capability.ops.flash_attn_metadata
+    if damage == "export-identity":
+        capability.binding.flash_attn_metadata = Mock()
+    else:
+        schema = str(function.default._schema)
+        schema = (
+            schema.replace("is_grad_enabled=False", "is_grad_enabled=True")
+            if damage == "default"
+            else schema.replace("*, ", "")
+        )
+        function.default._schema = parse_schema(schema)
+    with pytest.raises(RuntimeError, match="dispatcher ABI mismatch"):
+        capability.module.supports_dense_flash_attn_sinks()
+    capability.load.assert_not_called()
 
 
 @pytest.fixture

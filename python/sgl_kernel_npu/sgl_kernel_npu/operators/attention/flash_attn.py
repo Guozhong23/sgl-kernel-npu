@@ -1,6 +1,7 @@
 """Dense CANN FlashAttn and metadata from the wheel's arch35/9.2.0 profile."""
 
 import importlib
+import inspect
 import json
 from functools import lru_cache
 from pathlib import Path
@@ -12,6 +13,7 @@ from ..utils.registry import get_impl_by_name, register_impl, register_operator
 _BUNDLE = "sgl_kernel_npu._third_party.sgl_ops_transformer"
 _EXPORTS = ("flash_attn", "flash_attn_metadata")
 _BACKEND = "cann_ops_transformers_cann920"
+_TORCH_NAMESPACE = "sgl_kernel_npu_dense_flash_attn"
 
 
 def _pair_is_packaged():
@@ -56,6 +58,39 @@ def _pair_is_packaged():
     return False
 
 
+def _validate_pair(functions, binding):
+    """Check dispatcher identity/ABI before loading or executing the bridge."""
+    from torch._C import parse_schema
+
+    declarations = binding.flash_attn_op_builder.schema()
+    if not isinstance(declarations, (list, tuple)) or len(declarations) != 2:
+        raise RuntimeError("Unexpected bundled dense FlashAttn schema declarations")
+    expected = {}
+    for declaration in declarations:
+        schema = parse_schema(f"{_TORCH_NAMESPACE}::{declaration}")
+        if schema.name in expected:
+            raise RuntimeError("Duplicate bundled dense FlashAttn schema declaration")
+        expected[schema.name] = schema
+
+    for name, function in zip(_EXPORTS, functions):
+        schema = expected.get(f"{_TORCH_NAMESPACE}::{name}")
+        public_arguments = tuple(
+            key for key in inspect.signature(globals()[name]).parameters if key != "impl"
+        )
+        actual = getattr(getattr(function, "default", None), "_schema", None)
+        if (
+            schema is None
+            or tuple(arg.name for arg in schema.arguments) != public_arguments
+            or str(actual) != str(schema)
+            or function is not getattr(binding, name)
+        ):
+            raise RuntimeError(
+                f"Bundled {name} dispatcher ABI mismatch: expected {schema}, got {actual}. "
+                "Rebuild and reinstall sgl-kernel-npu with the isolated dense FlashAttn "
+                "bindings; external cann_ops_transformer registrations must not be reused."
+            )
+
+
 @lru_cache(maxsize=1)
 def _load_pair():
     if not _pair_is_packaged():
@@ -76,6 +111,7 @@ def _load_pair():
     # attention/metadata kernel. The upstream loader may JIT-build it on first
     # use. This avoids reporting True for a merely registered, broken binding.
     binding = importlib.import_module(_BUNDLE + ".ops.attention.flash_attn.flash_attn")
+    _validate_pair(functions, binding)
     extension = binding.flash_attn_op_builder.load()
     for name in _EXPORTS:
         if not callable(getattr(extension, name)):
@@ -92,7 +128,8 @@ def supports_dense_flash_attn_sinks():
 
     No NPU tensor is allocated and no NPU kernel is launched by this query. The
     upstream C++ bridge loader may compile on its first use. Success establishes
-    Python/native bridge loadability. ACLNN symbols are resolved on execution;
+    isolated dispatcher ABI compatibility and Python/native bridge loadability.
+    ACLNN symbols are resolved on execution;
     this query does not validate them, device kernels, numerical accuracy or
     any particular shape or SWA window. Execution errors also propagate.
     """
